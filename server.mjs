@@ -18,9 +18,10 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-4-live';
 const GEMINI_VOICE = process.env.GEMINI_VOICE || '';
 const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
 const CLAUDE_CWD = process.env.CLAUDE_CWD || os.homedir();
-// Default lets Claude Code edit files without asking. Anything else it needs
-// permission for will fail instead of hanging. Override with CLAUDE_ARGS.
-const CLAUDE_ARGS = (process.env.CLAUDE_ARGS || '--permission-mode acceptEdits').split(/\s+/).filter(Boolean);
+// Default is auto mode: Claude Code runs commands (ssh, network lookups, edits) on its own
+// and refuses ones it judges risky. Nobody is there to approve a prompt, so anything it
+// won't run fails instead of hanging. Override with CLAUDE_ARGS.
+const CLAUDE_ARGS = (process.env.CLAUDE_ARGS || '--permission-mode auto').split(/\s+/).filter(Boolean);
 const JOB_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MIN || 30) * 60e3;
 
 const GEMINI_URL =

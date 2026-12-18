@@ -43,7 +43,7 @@ Tailscale serves the page.
 | `GEMINI_MODEL` | `gemini-4-live` | Live API model |
 | `GEMINI_VOICE` | Gemini default | Voice name, optional |
 | `CLAUDE_CWD` | home directory | Folder Claude Code works in |
-| `CLAUDE_ARGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p`. Anything not allowed fails rather than hanging. |
+| `CLAUDE_ARGS` | `--permission-mode auto` | Extra flags for `claude -p`. Auto mode runs commands such as `ssh` on its own and refuses risky ones. Anything refused fails rather than hanging. Use `--permission-mode acceptEdits` to allow only file edits. |
 | `VOICE_TOKEN` | random, saved in `.token` | Access token |
 | `PORT` / `BIND` | `8787` / `127.0.0.1` | Local listener, proxied by Tailscale |
 | `HTTPS_PORT` | `8444` | Tailscale HTTPS port. Its own port so it doesn't replace whatever is already on 443. Tailnet only. |
