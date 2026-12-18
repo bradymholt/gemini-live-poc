@@ -19,9 +19,9 @@ cd Gemini-Live-POC
 ```
 
 `start.sh` asks for your Gemini API key once (saved in `.env`), installs the one
-dependency, turns on `tailscale serve` for HTTPS, and prints the URL and access token.
+dependency, turns on `tailscale serve` for HTTPS on port 8444, and prints the URL and access token.
 
-On your phone, open `https://<pi-name>.<tailnet>.ts.net/#token=<token>` once. The token is
+On your phone, open `https://<pi-name>.<tailnet>.ts.net:8444/#token=<token>` once. The token is
 remembered after that. Tap **Tap to talk**.
 
 Needs: Node 18+, Claude Code logged in on the Pi, Tailscale, and HTTPS enabled for your tailnet
@@ -46,6 +46,7 @@ Tailscale serves the page.
 | `CLAUDE_ARGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p`. Anything not allowed fails rather than hanging. |
 | `VOICE_TOKEN` | random, saved in `.token` | Access token |
 | `PORT` / `BIND` | `8787` / `127.0.0.1` | Local listener, proxied by Tailscale |
+| `HTTPS_PORT` | `8444` | Tailscale HTTPS port. Its own port so it doesn't replace whatever is already on 443. Tailnet only. |
 | `JOB_TIMEOUT_MIN` | `30` | Stops a runaway task |
 
 ## Security notes
