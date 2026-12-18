@@ -140,17 +140,34 @@ async function startMic() {
   };
   micSource.connect(micNode);
   listening = true;
+  holdScreen();
   talk.textContent = 'Listening…\nTap to stop';
   talk.classList.add('live');
 }
 function stopMic() {
   listening = false;
+  releaseScreen();
   micNode?.disconnect(); micSource?.disconnect();
   micStream?.getTracks().forEach((t) => t.stop());
   micNode = micSource = micStream = null;
   talk.textContent = 'Tap to talk';
   talk.classList.remove('live');
 }
+
+// ---- Keep the screen on while the mic is live ---------------------------------------
+// The browser suspends this page when the screen turns off, which drops the mic and the
+// connection. A screen wake lock prevents that. The browser releases it whenever the page
+// is hidden, so it is requested again when the page comes back.
+let wakeLock = null;
+async function holdScreen() {
+  if (!('wakeLock' in navigator) || wakeLock || document.visibilityState !== 'visible') return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch {}
+}
+function releaseScreen() { wakeLock?.release().catch(() => {}); wakeLock = null; }
+document.addEventListener('visibilitychange', () => { if (listening) holdScreen(); });
 
 // ---- Connection to the Pi ---------------------------------------------------------------
 let ws = null, ready = false, retry = 0;
