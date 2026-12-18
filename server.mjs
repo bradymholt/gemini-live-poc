@@ -64,6 +64,24 @@ const readLastSession = () => {
 };
 const calls = new Map();
 
+// Each call's Claude Code session and Gemini resume handle are saved to disk, so a call
+// picks up both conversations after the server restarts. Entries expire after a day.
+const CALLS_FILE = path.join(here, '.calls.json');
+const SAVED_CALL_TTL_MS = 24 * 3600e3;
+let savedCalls = {};
+try {
+  savedCalls = JSON.parse(fs.readFileSync(CALLS_FILE, 'utf8'));
+} catch {}
+function writeSavedCalls() {
+  const now = Date.now();
+  for (const [id, c] of Object.entries(savedCalls)) if (now - c.updatedAt > SAVED_CALL_TTL_MS) delete savedCalls[id];
+  fs.writeFile(CALLS_FILE, JSON.stringify(savedCalls), { mode: 0o600 }, () => {});
+}
+function saveCall(call) {
+  savedCalls[call.id] = { claudeSessionId: call.claude?.sessionId || null, geminiHandle: call.geminiHandle || null, updatedAt: Date.now() };
+  writeSavedCalls();
+}
+
 function getCall(id) {
   let call = calls.get(id);
   if (call) {
@@ -71,7 +89,8 @@ function getCall(id) {
     call.hungUp = false;
     return call;
   }
-  call = { id, conns: new Set(), undelivered: [], previousSessionId: readLastSession() };
+  const saved = savedCalls[id];
+  call = { id, conns: new Set(), undelivered: [], previousSessionId: readLastSession(), geminiHandle: saved?.geminiHandle || null };
   call.newSession = (resumeId = null) => {
     call.claude?.end();
     call.claude = new ClaudeSession({
@@ -81,10 +100,13 @@ function getCall(id) {
       timeoutMs: JOB_TIMEOUT_MS,
       resumeId,
       onEvent: (job, event) => onJobEvent(call, job, event),
-      onSessionId: (sid) => fs.writeFile(LAST_SESSION_FILE, sid + '\n', () => {}),
+      onSessionId: (sid) => {
+        fs.writeFile(LAST_SESSION_FILE, sid + '\n', () => {});
+        saveCall(call);
+      },
     });
   };
-  call.newSession();
+  call.newSession(saved?.claudeSessionId || null);
   calls.set(id, call);
   return call;
 }
@@ -98,6 +120,8 @@ function leaveCall(call, conn) {
     if (call.claude.busy) return (call.idleTimer = setTimeout(tryEnd, 60e3)); // let running work finish
     call.claude.end();
     calls.delete(call.id);
+    delete savedCalls[call.id];
+    writeSavedCalls();
   };
   call.idleTimer = setTimeout(tryEnd, call.hungUp ? 0 : CALL_IDLE_MS);
 }
@@ -192,7 +216,7 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, url.searchParams.get('call')));
 });
 
-function setupMessage(withInputTranscription) {
+function setupMessage(withInputTranscription, resumeHandle) {
   const generationConfig = { responseModalities: ['AUDIO'] };
   if (GEMINI_VOICE) generationConfig.speechConfig = { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_VOICE } } };
   const setup = {
@@ -201,6 +225,10 @@ function setupMessage(withInputTranscription) {
     systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
     tools: TOOLS,
     outputAudioTranscription: {},
+    // Lets a reconnect continue the same Gemini conversation instead of starting over.
+    sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
+    // Drops the oldest turns as the conversation grows, so long calls don't hit the session limit.
+    contextWindowCompression: { slidingWindow: {} },
   };
   if (withInputTranscription) setup.inputAudioTranscription = {};
   return { setup };
@@ -270,7 +298,8 @@ wss.on('connection', (browser, callId) => {
   function connect() {
     ready = false;
     gemini = new WebSocket(`${GEMINI_URL}?key=${encodeURIComponent(GEMINI_API_KEY)}`);
-    gemini.on('open', () => gemini.send(JSON.stringify(setupMessage(inputTranscription))));
+    const resuming = thisCall.geminiHandle;
+    gemini.on('open', () => gemini.send(JSON.stringify(setupMessage(inputTranscription, resuming))));
     gemini.on('message', (raw) => {
       let msg;
       try {
@@ -283,6 +312,10 @@ wss.on('connection', (browser, callId) => {
         send({ type: 'ready' });
         while (pendingText.length) geminiSend({ realtimeInput: { text: pendingText.shift() } });
         return;
+      }
+      if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate.newHandle) {
+        thisCall.geminiHandle = msg.sessionResumptionUpdate.newHandle;
+        saveCall(thisCall);
       }
       if (msg.toolCall?.functionCalls) handleToolCall(msg.toolCall.functionCalls);
       const sc = msg.serverContent;
@@ -304,6 +337,11 @@ wss.on('connection', (browser, callId) => {
       const wasReady = ready;
       ready = false;
       if (closed) return;
+      if (!wasReady && resuming && thisCall.geminiHandle === resuming) {
+        // The resume handle was refused (expired, most likely). Start a new Gemini conversation.
+        thisCall.geminiHandle = null;
+        return connect();
+      }
       if (!wasReady && inputTranscription) {
         // The setup may have been rejected over the optional transcription field. Try once without it.
         inputTranscription = false;

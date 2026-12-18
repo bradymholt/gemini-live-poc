@@ -7,3 +7,4 @@ android/app/build/
 android/local.properties
 android/release.p12
 .last-session
+.calls.json
