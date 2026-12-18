@@ -15,7 +15,6 @@ Your Gemini API key stays on the Pi. The browser never sees it.
 ```bash
 git clone https://github.com/bradymholt/Gemini-Live-POC.git
 cd Gemini-Live-POC
-git checkout claude/voice-bridge   # skip once it's merged to main
 ./start.sh
 ```
 
