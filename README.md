@@ -1,1 +1,61 @@
 # Gemini-Live-POC
+
+Talk to Claude Code on your Raspberry Pi by voice. A web page with a big talk button uses
+Gemini Live for the ears and mouth, and hands real work to Claude Code running on the Pi.
+
+```
+phone browser ──https (Tailscale)──> Pi: server.mjs ──> Gemini Live (voice)
+                                                  └──> `claude -p` (does the work)
+```
+
+Your Gemini API key stays on the Pi. The browser never sees it.
+
+## Run it on the Pi
+
+```bash
+git clone https://github.com/bradymholt/Gemini-Live-POC.git
+cd Gemini-Live-POC
+git checkout claude/voice-bridge   # skip once it's merged to main
+./start.sh
+```
+
+`start.sh` asks for your Gemini API key once (saved in `.env`), installs the one
+dependency, turns on `tailscale serve` for HTTPS, and prints the URL and access token.
+
+On your phone, open `https://<pi-name>.<tailnet>.ts.net/#token=<token>` once. The token is
+remembered after that. Tap **Tap to talk**.
+
+Needs: Node 18+, Claude Code logged in on the Pi, Tailscale, and HTTPS enabled for your tailnet
+(Tailscale admin console, DNS tab). Browsers only allow the microphone over HTTPS, which is why
+Tailscale serves the page.
+
+## How it behaves
+
+- Say what you want done. Gemini passes it to Claude Code, says it's started, and keeps talking.
+- When Claude Code finishes, Gemini speaks up with a short summary. Tasks run one at a time.
+- Claude Code keeps one running conversation, so follow-ups like "now commit that" have context.
+- You can also type a message instead of talking.
+
+## Settings (environment variables or `.env`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GEMINI_API_KEY` | none | Required |
+| `GEMINI_MODEL` | `gemini-live-1` | Live API model |
+| `GEMINI_VOICE` | Gemini default | Voice name, optional |
+| `CLAUDE_CWD` | home directory | Folder Claude Code works in |
+| `CLAUDE_ARGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p`. Anything not allowed fails rather than hanging. |
+| `VOICE_TOKEN` | random, saved in `.token` | Access token |
+| `PORT` / `BIND` | `8787` / `127.0.0.1` | Local listener, proxied by Tailscale |
+| `JOB_TIMEOUT_MIN` | `30` | Stops a runaway task |
+
+## Security notes
+
+Anyone with the token and tailnet access can make Claude Code run tasks on the Pi, so keep
+`CLAUDE_CWD` and `CLAUDE_ARGS` as tight as you're comfortable with. The server only listens on
+localhost, and Tailscale limits who can reach it.
+
+## Status
+
+Untested against the real Gemini Live API and a real Pi; the server and Claude Code hand-off were
+checked against local stand-ins. If something fails, the page shows the error.
