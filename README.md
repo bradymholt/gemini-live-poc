@@ -40,7 +40,7 @@ Tailscale serves the page.
 | Variable | Default | Meaning |
 |---|---|---|
 | `GEMINI_API_KEY` | none | Required |
-| `GEMINI_MODEL` | `gemini-live-1` | Live API model |
+| `GEMINI_MODEL` | `gemini-4-live` | Live API model |
 | `GEMINI_VOICE` | Gemini default | Voice name, optional |
 | `CLAUDE_CWD` | home directory | Folder Claude Code works in |
 | `CLAUDE_ARGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p`. Anything not allowed fails rather than hanging. |
