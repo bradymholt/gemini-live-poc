@@ -75,6 +75,7 @@ class VoiceService : Service() {
     @Volatile private var active = false
     private var retry = 0
     private var target: Link.Target? = null
+    private var callId = ""  // one per call; reconnects reuse it so the Pi keeps the same Claude Code session
     private val reconnect = Runnable { connect() }
 
     private var recorder: AudioRecord? = null
@@ -127,6 +128,7 @@ class VoiceService : Service() {
             return
         }
         target = parsed
+        callId = java.util.UUID.randomUUID().toString()
         active = true
         retry = 0
         Bridge.inCall = true
@@ -159,6 +161,7 @@ class VoiceService : Service() {
         active = false
         ready = false
         Bridge.main.removeCallbacks(reconnect)
+        socket?.send(JSONObject().put("type", "hangup").toString()) // lets the Pi end the Claude Code session now
         socket?.close(1000, "Hung up")
         socket = null
         stopAudio()
@@ -284,7 +287,7 @@ class VoiceService : Service() {
         if (!active) return
         val t = target ?: return
         setStatus(if (retry == 0) "Connecting…" else "Reconnecting…")
-        socket = http.newWebSocket(Request.Builder().url(t.wsUrl).build(), Listener())
+        socket = http.newWebSocket(Request.Builder().url("${t.wsUrl}&call=$callId").build(), Listener())
     }
 
     private fun dropped(code: Int?) {
@@ -360,11 +363,13 @@ class VoiceService : Service() {
                 val status = m.optString("status")
                 val label = mapOf("queued" to "queued", "running" to "running", "done" to "finished", "failed" to "failed")[status] ?: status
                 val result = m.optString("result").takeIf { it.isNotEmpty() }?.let { "\n$it" } ?: ""
-                Bridge.add(
+                Bridge.task(
+                    m.optInt("id"),
                     if (status == "failed") Bridge.Kind.ERROR else Bridge.Kind.TASK,
                     "Claude Code task ${m.optInt("id")} $label: ${m.optString("task").take(140)}$result",
                 )
             }
+            "progress" -> Bridge.progress(m.optInt("id"), m.optString("text"))
             "status" -> setStatus(m.optString("text"))
             "error" -> {
                 Bridge.add(Bridge.Kind.ERROR, m.optString("text"))

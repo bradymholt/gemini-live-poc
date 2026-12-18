@@ -43,6 +43,22 @@ object Bridge {
     fun endTurn() {
         streaming = null
     }
+
+    private val taskLines = HashMap<Int, Line>()
+
+    /** Shows a Claude Code task. A status change replaces its earlier line and moves it to the bottom. */
+    fun task(id: Int, kind: Kind, text: String) {
+        taskLines[id]?.let { lines.remove(it) }
+        add(kind, text)
+        taskLines[id] = lines.last()
+    }
+
+    /** Shows the step a running task is on, under its first line. */
+    fun progress(id: Int, step: String) {
+        val line = taskLines[id] ?: return
+        line.text = line.text.substringBefore('\n') + "\n→ " + step
+        changed()
+    }
 }
 
 /** The bridge link, as printed by start.sh: https://host:port/#token=XXXX */

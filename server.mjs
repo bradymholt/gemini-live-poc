@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { ClaudeSession } from './claude.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(here, 'public');
@@ -23,6 +23,9 @@ const CLAUDE_CWD = process.env.CLAUDE_CWD || os.homedir();
 // won't run fails instead of hanging. Override with CLAUDE_ARGS.
 const CLAUDE_ARGS = (process.env.CLAUDE_ARGS || '--permission-mode auto').split(/\s+/).filter(Boolean);
 const JOB_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MIN || 30) * 60e3;
+// How long a call's Claude Code session stays alive after the last connection closes,
+// so a dropped connection or reloaded page picks up the same conversation.
+const CALL_IDLE_MS = Number(process.env.CALL_IDLE_MIN || 10) * 60e3;
 
 const GEMINI_URL =
   process.env.GEMINI_WS_URL ||
@@ -48,64 +51,66 @@ function tokenOk(candidate) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-// ---- Claude Code jobs --------------------------------------------------------
-let claudeSessionId = null; // keeps one running conversation with Claude Code
-let jobCounter = 0;
-const jobs = new Map();
-let running = false;
-const queue = [];
-
-function runClaude(task) {
-  return new Promise((resolve) => {
-    const args = ['-p', task, '--output-format', 'json', ...CLAUDE_ARGS];
-    if (claudeSessionId) args.push('--resume', claudeSessionId);
-    const child = spawn(CLAUDE_BIN, args, { cwd: CLAUDE_CWD, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    let err = '';
-    const timer = setTimeout(() => child.kill('SIGTERM'), JOB_TIMEOUT_MS);
-    child.stdout.on('data', (d) => (out += d));
-    child.stderr.on('data', (d) => (err += d));
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      resolve({ ok: false, text: `Couldn't start Claude Code: ${e.message}` });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      try {
-        const data = JSON.parse(out);
-        if (data.session_id) claudeSessionId = data.session_id;
-        resolve({ ok: !data.is_error, text: String(data.result ?? '').trim() || '(no output)' });
-      } catch {
-        resolve({ ok: false, text: (err || out || `Claude Code exited with code ${code}`).trim().slice(-1500) });
-      }
-    });
-  });
-}
-
-// Jobs run one at a time so they never edit the same files concurrently.
-function submitJob(task, onDone) {
-  const id = ++jobCounter;
-  const job = { id, task, status: 'queued', startedAt: Date.now() };
-  jobs.set(id, job);
-  queue.push({ job, onDone });
-  pump();
-  return job;
-}
-
-async function pump() {
-  if (running) return;
-  const next = queue.shift();
-  if (!next) return;
-  running = true;
-  next.job.status = 'running';
-  const result = await runClaude(next.job.task);
-  next.job.status = result.ok ? 'done' : 'failed';
-  next.job.result = result.text;
-  running = false;
+// ---- Calls -------------------------------------------------------------------------
+// A call is one conversation from the phone. It has its own long-running Claude Code
+// session and survives dropped connections: the client reconnects with the same call id.
+const LAST_SESSION_FILE = path.join(here, '.last-session');
+const readLastSession = () => {
   try {
-    next.onDone(next.job);
-  } catch {}
-  pump();
+    return fs.readFileSync(LAST_SESSION_FILE, 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+};
+const calls = new Map();
+
+function getCall(id) {
+  let call = calls.get(id);
+  if (call) {
+    clearTimeout(call.idleTimer);
+    call.hungUp = false;
+    return call;
+  }
+  call = { id, conns: new Set(), undelivered: [], previousSessionId: readLastSession() };
+  call.newSession = (resumeId = null) => {
+    call.claude?.end();
+    call.claude = new ClaudeSession({
+      bin: CLAUDE_BIN,
+      args: CLAUDE_ARGS,
+      cwd: CLAUDE_CWD,
+      timeoutMs: JOB_TIMEOUT_MS,
+      resumeId,
+      onEvent: (job, event) => onJobEvent(call, job, event),
+      onSessionId: (sid) => fs.writeFile(LAST_SESSION_FILE, sid + '\n', () => {}),
+    });
+  };
+  call.newSession();
+  calls.set(id, call);
+  return call;
+}
+
+function leaveCall(call, conn) {
+  call.conns.delete(conn);
+  if (call.conns.size) return;
+  clearTimeout(call.idleTimer);
+  const tryEnd = () => {
+    if (call.conns.size) return;
+    if (call.claude.busy) return (call.idleTimer = setTimeout(tryEnd, 60e3)); // let running work finish
+    call.claude.end();
+    calls.delete(call.id);
+  };
+  call.idleTimer = setTimeout(tryEnd, call.hungUp ? 0 : CALL_IDLE_MS);
+}
+
+// Results go to the newest open connection on the call, or wait for the next one.
+function onJobEvent(call, job, event) {
+  const conn = [...call.conns].at(-1);
+  if (event === 'finished') {
+    if (conn) conn.result(job);
+    else call.undelivered.push(job);
+  } else if (conn) {
+    conn.jobEvent(job, event);
+  }
 }
 
 const clip = (s, n = 3000) => (s.length > n ? s.slice(0, n) + '\n…(truncated)' : s);
@@ -126,7 +131,20 @@ const TOOLS = [
       },
       {
         name: 'job_status',
-        description: 'Check on Claude Code tasks that were started earlier. Returns each recent task with its status.',
+        description:
+          'Check on Claude Code tasks from this call: each recent task with its status, and for a running task the steps it has taken so far.',
+        parameters: { type: 'OBJECT', properties: {} },
+      },
+      {
+        name: 'start_fresh_claude_session',
+        description:
+          'Start a new, empty Claude Code conversation for the rest of this call, forgetting earlier tasks. Only when Brady asks to start over or start fresh.',
+        parameters: { type: 'OBJECT', properties: {} },
+      },
+      {
+        name: 'continue_previous_claude_session',
+        description:
+          "Switch Claude Code to the conversation from Brady's previous call, so it remembers that work. Use when he says to pick up where he left off or continue from last time.",
         parameters: { type: 'OBJECT', properties: {} },
       },
     ],
@@ -137,6 +155,8 @@ const SYSTEM_PROMPT = `You are the voice front end for Claude Code, a coding age
 - Keep replies short and conversational; they are spoken aloud.
 - When Brady wants anything done on the Pi (code, files, git, commands, checking something), call run_claude_code with a complete, self-contained instruction. Then tell him briefly that it's started and keep chatting. Do not wait in silence.
 - When a message starts with "[Claude Code finished", summarize the outcome in a sentence or two. Offer detail only if he asks. If it failed, say so plainly.
+- Messages starting with "[Claude Code progress" are updates on a long task. Give a one-sentence update on what it's doing, and don't call any tools for them.
+- Claude Code remembers earlier tasks in this call, so follow-ups like "now commit that" can refer back.
 - Never claim a task succeeded before you've been told it finished.`;
 
 // ---- HTTP -----------------------------------------------------------------------
@@ -169,7 +189,7 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws));
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, url.searchParams.get('call')));
 });
 
 function setupMessage(withInputTranscription) {
@@ -186,18 +206,12 @@ function setupMessage(withInputTranscription) {
   return { setup };
 }
 
-// Open connections, newest last. A task's result goes to the connection that started it,
-// or to the newest open one if that dropped (phone changed networks, page reloaded).
-// With nobody connected, results wait here for the next connection.
-const conns = new Set();
-const undelivered = [];
-function deliverResult(origin, j) {
-  const target = conns.has(origin) ? origin : [...conns].at(-1);
-  if (target) target.result(j);
-  else undelivered.push(j);
-}
+const PROGRESS_SPOKEN_AFTER_MS = 60e3; // stay quiet about tasks shorter than this
+const PROGRESS_SPOKEN_EVERY_MS = 90e3;
 
-wss.on('connection', (browser) => {
+wss.on('connection', (browser, callId) => {
+  // Clients send a call id so a reconnect rejoins the same call. Older clients don't.
+  const thisCall = getCall(/^[\w-]{8,64}$/.test(callId || '') ? callId : crypto.randomUUID());
   const send = (obj) => browser.readyState === WebSocket.OPEN && browser.send(JSON.stringify(obj));
   let gemini = null;
   let ready = false;
@@ -217,20 +231,36 @@ wss.on('connection', (browser) => {
       if (call.name === 'run_claude_code') {
         const task = String(call.args?.task || '').trim();
         if (!task) return { id: call.id, name: call.name, response: { result: { error: 'No task given' } } };
-        const job = submitJob(task, (j) => {
-          deliverResult(conn, j);
-        });
-        send({ type: 'job', id: job.id, status: job.status, task });
-        return { id: call.id, name: call.name, response: { result: { started: true, task_id: job.id } } };
+        const job = thisCall.claude.submit(task);
+        if (job.status === 'queued') send({ type: 'job', id: job.id, status: job.status, task });
+        return {
+          id: call.id,
+          name: call.name,
+          response: { result: { started: job.status === 'running', queued: job.status === 'queued', task_id: job.id } },
+        };
       }
       if (call.name === 'job_status') {
-        const list = [...jobs.values()].slice(-5).map((j) => ({
+        const list = thisCall.claude.recent().map((j) => ({
           id: j.id,
           task: j.task.slice(0, 120),
           status: j.status,
+          steps_so_far: j.status === 'running' ? j.steps.slice(-6) : undefined,
+          running_for_seconds: j.status === 'running' ? Math.round((Date.now() - j.startedAt) / 1000) : undefined,
           result: j.result ? clip(j.result, 500) : undefined,
         }));
         return { id: call.id, name: call.name, response: { result: { jobs: list } } };
+      }
+      if (call.name === 'start_fresh_claude_session' || call.name === 'continue_previous_claude_session') {
+        const fresh = call.name === 'start_fresh_claude_session';
+        let result;
+        if (thisCall.claude.busy) result = { error: 'Claude Code is in the middle of a task. Try again when it finishes.' };
+        else if (!fresh && !thisCall.previousSessionId) result = { error: 'There is no earlier conversation to continue.' };
+        else {
+          thisCall.newSession(fresh ? null : thisCall.previousSessionId);
+          result = { ok: true };
+        }
+        send({ type: 'status', text: result.ok ? (fresh ? 'Fresh Claude Code session' : 'Continuing last conversation') : 'Connected' });
+        return { id: call.id, name: call.name, response: { result } };
       }
       return { id: call.id, name: call.name, response: { result: { error: 'Unknown tool' } } };
     });
@@ -299,9 +329,23 @@ wss.on('connection', (browser) => {
       send({ type: 'job', id: j.id, status: j.status, task: j.task, result: clip(j.result || '', 600) });
       announce(`[Claude Code finished task ${j.id}: ${j.status}]\n${clip(j.result || '')}`);
     },
+    jobEvent(j, event) {
+      if (event === 'running') {
+        send({ type: 'job', id: j.id, status: 'running', task: j.task });
+        return;
+      }
+      send({ type: 'progress', id: j.id, text: j.steps.at(-1) });
+      // On long tasks, have Gemini say what's happening now and then instead of going quiet.
+      const now = Date.now();
+      if (now - j.startedAt < PROGRESS_SPOKEN_AFTER_MS || now - (j.lastSpoken || j.startedAt) < PROGRESS_SPOKEN_EVERY_MS) return;
+      j.lastSpoken = now;
+      announce(`[Claude Code progress on task ${j.id}, ${Math.round((now - j.startedAt) / 60e3)} min in. Latest steps: ${j.steps.slice(-4).join('; ')}]`);
+    },
   };
-  conns.add(conn);
-  while (undelivered.length) conn.result(undelivered.shift());
+  thisCall.conns.add(conn);
+  while (thisCall.undelivered.length) conn.result(thisCall.undelivered.shift());
+  // Tell a reconnecting client what's still running.
+  for (const j of thisCall.claude.recent()) if (j.status === 'running') send({ type: 'job', id: j.id, status: 'running', task: j.task });
 
   connect();
 
@@ -314,11 +358,12 @@ wss.on('connection', (browser) => {
     try {
       const msg = JSON.parse(raw.toString());
       if (msg.type === 'text' && msg.text) geminiSend({ realtimeInput: { text: String(msg.text) } });
+      if (msg.type === 'hangup') thisCall.hungUp = true; // end the session right away, not after the idle wait
     } catch {}
   });
   browser.on('close', () => {
     closed = true;
-    conns.delete(conn);
+    leaveCall(thisCall, conn);
     gemini?.close();
   });
 });

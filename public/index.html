@@ -50,6 +50,11 @@ try {
 if (!token) token = prompt('Access token (printed when the server starts):') || '';
 if (token) try { localStorage.setItem('voiceToken', token); } catch {}
 
+// One call per tab: a reload or reconnect rejoins the same Claude Code conversation.
+let callId = sessionStorage.getItem('callId');
+if (!callId) { callId = crypto.randomUUID(); sessionStorage.setItem('callId', callId); }
+const jobBubbles = new Map();
+
 function add(cls, text) {
   const div = document.createElement('div');
   div.className = 'msg ' + cls;
@@ -175,7 +180,7 @@ let youBubble = null, claudeBubble = null;
 
 function connect() {
   setState('Connecting…');
-  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${encodeURIComponent(token)}&call=${callId}`);
   ws.onopen = () => { retry = 0; };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
@@ -187,7 +192,14 @@ function connect() {
     else if (m.type === 'turnComplete') { youBubble = claudeBubble = null; }
     else if (m.type === 'job') {
       const label = { queued: 'Queued', running: 'Running', done: 'Finished', failed: 'Failed' }[m.status] || m.status;
-      add('job' + (m.status === 'failed' ? ' err' : ''), `Claude Code task ${m.id} — ${label}: ${m.task.slice(0, 140)}${m.result ? '\n' + m.result : ''}`);
+      const text = `Claude Code task ${m.id} — ${label}: ${m.task.slice(0, 140)}${m.result ? '\n' + m.result : ''}`;
+      const b = jobBubbles.get(m.id);
+      if (b) { b.textContent = text; b.className = 'msg job' + (m.status === 'failed' ? ' err' : ''); }
+      else jobBubbles.set(m.id, add('job' + (m.status === 'failed' ? ' err' : ''), text));
+    }
+    else if (m.type === 'progress') {
+      const b = jobBubbles.get(m.id);
+      if (b) { b.textContent = b.textContent.split('\n')[0] + '\n→ ' + m.text; log.scrollTop = log.scrollHeight; }
     }
     else if (m.type === 'status') setState(m.text);
     else if (m.type === 'error') { add('err', m.text); setState('Error'); }

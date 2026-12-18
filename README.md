@@ -32,7 +32,13 @@ Tailscale serves the page.
 
 - Say what you want done. Gemini passes it to Claude Code, says it's started, and keeps talking.
 - When Claude Code finishes, Gemini speaks up with a short summary. Tasks run one at a time.
-- Claude Code keeps one running conversation, so follow-ups like "now commit that" have context.
+- Each call gets its own Claude Code session: one process that stays running for the call, so
+  follow-ups like "now commit that" have context and there's no start-up wait between tasks.
+- A dropped connection or reloaded page rejoins the same call and session. The session ends when you
+  hang up in the app, or `CALL_IDLE_MIN` after the last connection closes.
+- Say "start fresh" for an empty session, or "pick up where we left off" to continue the previous
+  call's conversation.
+- Long tasks show each step as it happens, and Gemini gives a short spoken update every minute or two.
 - You can also type a message instead of talking.
 
 ## Settings (environment variables or `.env`)
@@ -48,6 +54,7 @@ Tailscale serves the page.
 | `PORT` / `BIND` | `8787` / `127.0.0.1` | Local listener, proxied by Tailscale |
 | `HTTPS_PORT` | `8444` | Tailscale HTTPS port. Its own port so it doesn't replace whatever is already on 443. Tailnet only. |
 | `JOB_TIMEOUT_MIN` | `30` | Stops a runaway task |
+| `CALL_IDLE_MIN` | `10` | How long a call's Claude Code session waits for a reconnect before ending |
 
 ## Security notes
 
