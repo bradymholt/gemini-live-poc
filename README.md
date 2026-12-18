@@ -59,3 +59,18 @@ localhost, and Tailscale limits who can reach it.
 
 Untested against the real Gemini Live API and a real Pi; the server and Claude Code hand-off were
 checked against local stand-ins. If something fails, the page shows the error.
+
+## Android app
+
+The web page stops when the phone's screen turns off. The Android app in `android/` keeps the call
+going in the background, like a phone call, with Mute and Hang up in its notification.
+
+- GitHub Actions builds it on every push to `android/` and publishes `pi-voice.apk` as the latest
+  release: https://github.com/bradymholt/gemini-live-poc/releases/latest/download/pi-voice.apk
+- Install it on the phone (Android 10+), allow installs from your browser or Files app when asked,
+  then paste the bridge link with `#token=` into Settings and tap **Start call**.
+- Tailscale must be connected on the phone. For long calls, tap **Allow running in background** so
+  battery saving doesn't stop it.
+- Signing: set the `ANDROID_KEYSTORE_B64` (base64 PKCS12, alias `pivoice`) and
+  `ANDROID_KEYSTORE_PASSWORD` repo secrets so every build uses the same key and installs as an
+  update. Without them each build has a different key and the old app must be uninstalled first.
