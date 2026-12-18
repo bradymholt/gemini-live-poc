@@ -186,6 +186,17 @@ function setupMessage(withInputTranscription) {
   return { setup };
 }
 
+// Open connections, newest last. A task's result goes to the connection that started it,
+// or to the newest open one if that dropped (phone changed networks, page reloaded).
+// With nobody connected, results wait here for the next connection.
+const conns = new Set();
+const undelivered = [];
+function deliverResult(origin, j) {
+  const target = conns.has(origin) ? origin : [...conns].at(-1);
+  if (target) target.result(j);
+  else undelivered.push(j);
+}
+
 wss.on('connection', (browser) => {
   const send = (obj) => browser.readyState === WebSocket.OPEN && browser.send(JSON.stringify(obj));
   let gemini = null;
@@ -207,8 +218,7 @@ wss.on('connection', (browser) => {
         const task = String(call.args?.task || '').trim();
         if (!task) return { id: call.id, name: call.name, response: { result: { error: 'No task given' } } };
         const job = submitJob(task, (j) => {
-          send({ type: 'job', id: j.id, status: j.status, task: j.task, result: clip(j.result || '', 600) });
-          announce(`[Claude Code finished task ${j.id}: ${j.status}]\n${clip(j.result || '')}`);
+          deliverResult(conn, j);
         });
         send({ type: 'job', id: job.id, status: job.status, task });
         return { id: call.id, name: call.name, response: { result: { started: true, task_id: job.id } } };
@@ -284,6 +294,15 @@ wss.on('connection', (browser) => {
     send({ type: 'error', text: 'GEMINI_API_KEY is not set on the Pi.' });
     return browser.close();
   }
+  const conn = {
+    result(j) {
+      send({ type: 'job', id: j.id, status: j.status, task: j.task, result: clip(j.result || '', 600) });
+      announce(`[Claude Code finished task ${j.id}: ${j.status}]\n${clip(j.result || '')}`);
+    },
+  };
+  conns.add(conn);
+  while (undelivered.length) conn.result(undelivered.shift());
+
   connect();
 
   browser.on('message', (raw, isBinary) => {
@@ -299,6 +318,7 @@ wss.on('connection', (browser) => {
   });
   browser.on('close', () => {
     closed = true;
+    conns.delete(conn);
     gemini?.close();
   });
 });
